@@ -804,6 +804,30 @@ tr:hover td{background:#f8fdf8;}
 </div>
 
 <!-- ═══════════════════════════════════════════════════════ -->
+<!-- Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getDatabase, ref, set, get, push, onValue, remove } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyCDXiKDd2y2LWQhpDjmgLRvN_GyK9oUT_0",
+    authDomain: "sppgabsensi.firebaseapp.com",
+    databaseURL: "https://sppgabsensi-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "sppgabsensi",
+    storageBucket: "sppgabsensi.firebasestorage.app",
+    messagingSenderId: "773750411151",
+    appId: "1:773750411151:web:6d21e355650ec5c22005fa"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getDatabase(app);
+
+  // Expose ke window agar bisa dipakai script utama
+  window._FB = { db, ref, set, get, push, onValue, remove };
+  window._FB_READY = true;
+  window.dispatchEvent(new Event('firebase-ready'));
+</script>
+
 <script>
 /* ────────────────────────────────────────────────────────
    STORAGE KEYS & DEFAULTS
@@ -821,21 +845,142 @@ const DEFAULT_USERS=[
 let DB=[], USERS=[], CFG={name:'Dapur SPPG',addr:'',coord:'',rad:500};
 let SESS=null;
 
-function loadAll(){
-  try{DB=JSON.parse(localStorage.getItem(SK)||'[]');}catch(e){DB=[];}
-  try{USERS=JSON.parse(localStorage.getItem(UK)||'null');if(!USERS)throw 0;}catch(e){USERS=[...DEFAULT_USERS];saveUsers();}
-  try{CFG={...CFG,...JSON.parse(localStorage.getItem(CK)||'{}')};}catch(e){}
+/* ────────────────────────────────────────────────────────
+   FIREBASE HELPERS
+──────────────────────────────────────────────────────── */
+function fbReady(){ return window._FB_READY && window._FB; }
+
+// Konversi object Firebase {"-NxABC": {...}} → array
+function objToArr(obj){
+  if(!obj) return [];
+  return Object.entries(obj).map(([fbKey,val])=>({...val,_fbKey:fbKey}));
 }
-function saveDB(){localStorage.setItem(SK,JSON.stringify(DB));}
-function saveUsers(){
+
+/* ────────────────────────────────────────────────────────
+   LOAD ALL DATA (dari Firebase, fallback ke localStorage)
+──────────────────────────────────────────────────────── */
+async function loadAll(){
+  if(!fbReady()){
+    // Firebase belum siap, pakai localStorage sementara
+    try{DB=JSON.parse(localStorage.getItem(SK)||'[]');}catch(e){DB=[];}
+    try{USERS=JSON.parse(localStorage.getItem(UK)||'null');if(!USERS)throw 0;}catch(e){USERS=[...DEFAULT_USERS];saveUsers();}
+    try{CFG={...CFG,...JSON.parse(localStorage.getItem(CK)||'{}')};}catch(e){}
+    return;
+  }
+  const {db,ref,get} = window._FB;
+  try {
+    // Load absensi
+    const dbSnap = await get(ref(db,'absensi'));
+    DB = dbSnap.exists() ? objToArr(dbSnap.val()) : [];
+    // Urutkan terbaru di atas
+    DB.sort((a,b)=>(b.id||0)-(a.id||0));
+
+    // Load akun
+    const userSnap = await get(ref(db,'akun'));
+    if(userSnap.exists()){
+      USERS = objToArr(userSnap.val());
+    } else {
+      USERS = [...DEFAULT_USERS];
+      await saveUsers();
+    }
+
+    // Load config
+    const cfgSnap = await get(ref(db,'config'));
+    if(cfgSnap.exists()) CFG = {...CFG,...cfgSnap.val()};
+
+  } catch(e){
+    console.warn('Firebase loadAll error, fallback ke localStorage:', e);
+    try{DB=JSON.parse(localStorage.getItem(SK)||'[]');}catch(e2){DB=[];}
+    try{USERS=JSON.parse(localStorage.getItem(UK)||'null');if(!USERS)throw 0;}catch(e2){USERS=[...DEFAULT_USERS];}
+    try{CFG={...CFG,...JSON.parse(localStorage.getItem(CK)||'{}')};}catch(e2){}
+  }
+}
+
+/* ────────────────────────────────────────────────────────
+   SAVE DB (absensi) → Firebase
+──────────────────────────────────────────────────────── */
+async function saveDB(){
+  // Selalu simpan ke localStorage sebagai backup
+  localStorage.setItem(SK,JSON.stringify(DB));
+  if(!fbReady()) return;
+  const {db,ref,set} = window._FB;
+  try {
+    // Konversi array → object dengan key = id
+    const obj = {};
+    DB.forEach(r=>{ obj['rec_'+r.id] = r; });
+    await set(ref(db,'absensi'), obj);
+  } catch(e){ console.warn('Firebase saveDB error:', e); }
+}
+
+/* Simpan SATU record baru langsung (lebih efisien dari saveDB penuh) */
+async function saveOneRecord(rec){
+  localStorage.setItem(SK,JSON.stringify(DB)); // backup
+  if(!fbReady()) return;
+  const {db,ref,set} = window._FB;
+  try {
+    await set(ref(db,'absensi/rec_'+rec.id), rec);
+  } catch(e){ console.warn('Firebase saveOneRecord error:', e); }
+}
+
+/* Hapus SATU record */
+async function deleteOneRecord(id){
+  localStorage.setItem(SK,JSON.stringify(DB));
+  if(!fbReady()) return;
+  const {db,ref,remove} = window._FB;
+  try {
+    await remove(ref(db,'absensi/rec_'+id));
+  } catch(e){ console.warn('Firebase deleteOneRecord error:', e); }
+}
+
+/* ────────────────────────────────────────────────────────
+   SAVE USERS → Firebase
+──────────────────────────────────────────────────────── */
+async function saveUsers(){
   localStorage.setItem(UK,JSON.stringify(USERS));
-  // sync login store
-  localStorage.setItem('sppg_usr_sync',JSON.stringify({
-    karyawan:USERS.filter(u=>u.role==='karyawan').map(u=>({user:u.user,pass:u.pass,nama:u.nama,jabatan:u.jabatan})),
-    admin:USERS.filter(u=>u.role==='admin').map(u=>({user:u.user,pass:u.pass,nama:u.nama,jabatan:u.jabatan}))
-  }));
+  if(!fbReady()) return;
+  const {db,ref,set} = window._FB;
+  try {
+    const obj = {};
+    USERS.forEach(u=>{ obj['usr_'+u.id] = u; });
+    await set(ref(db,'akun'), obj);
+  } catch(e){ console.warn('Firebase saveUsers error:', e); }
 }
-function saveCFG(){localStorage.setItem(CK,JSON.stringify(CFG));}
+
+/* ────────────────────────────────────────────────────────
+   SAVE CONFIG → Firebase
+──────────────────────────────────────────────────────── */
+async function saveCFG(){
+  localStorage.setItem(CK,JSON.stringify(CFG));
+  if(!fbReady()) return;
+  const {db,ref,set} = window._FB;
+  try {
+    await set(ref(db,'config'), CFG);
+  } catch(e){ console.warn('Firebase saveCFG error:', e); }
+}
+
+/* ────────────────────────────────────────────────────────
+   REALTIME LISTENER — auto-refresh dashboard saat ada data baru
+──────────────────────────────────────────────────────── */
+function startRealtimeSync(){
+  if(!fbReady()) return;
+  const {db,ref,onValue} = window._FB;
+  onValue(ref(db,'absensi'), (snapshot)=>{
+    DB = snapshot.exists() ? objToArr(snapshot.val()) : [];
+    DB.sort((a,b)=>(b.id||0)-(a.id||0));
+    localStorage.setItem(SK,JSON.stringify(DB));
+    // Refresh UI jika dashboard aktif
+    if(document.getElementById('screen-admin')?.classList.contains('active') &&
+       document.getElementById('adm-dashboard')?.classList.contains('on')) renderAdmDash();
+    if(document.getElementById('screen-kar')?.classList.contains('active') &&
+       document.getElementById('kar-dash')?.classList.contains('on')) renderKarDash();
+  });
+  onValue(ref(db,'akun'), (snapshot)=>{
+    if(snapshot.exists()){
+      USERS = objToArr(snapshot.val());
+      localStorage.setItem(UK,JSON.stringify(USERS));
+    }
+  });
+}
 
 /* ────────────────────────────────────────────────────────
    UTILS
@@ -1087,7 +1232,7 @@ function saveSPPG(){
   CFG.addr=document.getElementById('cfg-addr').value;
   CFG.coord=document.getElementById('cfg-coord').value;
   CFG.rad=parseInt(document.getElementById('cfg-rad').value)||0;
-  saveCFG();toast('✅ Pengaturan tersimpan','ok');
+  saveCFG().then(()=>toast('✅ Pengaturan tersimpan','ok')).catch(()=>toast('✅ Pengaturan tersimpan','ok'));
 }
 function renderCfgStats(){
   const total=DB.length,hari=new Set(DB.map(r=>r.tanggal)).size,orang=new Set(DB.map(r=>r.nik)).size;
@@ -1097,11 +1242,14 @@ function renderCfgStats(){
 /* Delete / clear */
 function delRec(id){
   if(!confirm('Hapus catatan ini?'))return;
-  DB=DB.filter(r=>r.id!==id);saveDB();renderAbsensi();toast('Catatan dihapus');
+  DB=DB.filter(r=>r.id!==id);deleteOneRecord(id);renderAbsensi();toast('Catatan dihapus');
 }
 function clearAll(){
   if(!confirm('Hapus SEMUA data absensi? Tidak dapat dibatalkan!'))return;
-  DB=[];saveDB();renderAdmDash();renderAbsensi();toast('Semua data dihapus');
+  DB=[];
+  localStorage.setItem(SK,'[]');
+  if(fbReady()){ const {db,ref,set}=window._FB; set(ref(db,'absensi'),null).catch(e=>console.warn(e)); }
+  renderAdmDash();renderAbsensi();toast('Semua data dihapus');
 }
 
 /* Export CSV */
@@ -1352,7 +1500,7 @@ function submitAbsen(){
     selfie:selfieUrl,ttd:sigUrl,
     user:SESS?.user||''
   };
-  DB.unshift(rec);saveDB();
+  DB.unshift(rec);saveOneRecord(rec);
   karSetStep(5);
   document.getElementById('suc-ico').textContent=jenisAbsen==='masuk'?'✅':'🏠';
   document.getElementById('suc-t').textContent=jenisAbsen==='masuk'?'Absensi Masuk Berhasil!':'Absensi Pulang Berhasil!';
@@ -1474,27 +1622,43 @@ function tick(){
 }
 setInterval(tick,1000);tick();
 
+// Interval refresh ringan (backup jika listener terputus)
 setInterval(()=>{
-  // BUG 10 FIX: skip refresh when login screen is active
   if(document.getElementById('screen-login').classList.contains('active'))return;
-  loadAll();
-  if(document.getElementById('screen-admin').classList.contains('active')&&document.getElementById('adm-dashboard').classList.contains('on'))renderAdmDash();
-  if(document.getElementById('screen-kar').classList.contains('active')&&document.getElementById('kar-dash').classList.contains('on'))renderKarDash();
+  if(!fbReady()){
+    // Hanya reload dari localStorage jika Firebase belum siap
+    loadAll().then(()=>{
+      if(document.getElementById('screen-admin').classList.contains('active')&&document.getElementById('adm-dashboard').classList.contains('on'))renderAdmDash();
+      if(document.getElementById('screen-kar').classList.contains('active')&&document.getElementById('kar-dash').classList.contains('on'))renderKarDash();
+    });
+  }
 },12000);
 
 /* ────────────────────────────────────────────────────────
-   INIT
+   INIT — tunggu Firebase ready lalu load data
 ──────────────────────────────────────────────────────── */
-loadAll();
-// restore session if still valid
-try{
-  const s=JSON.parse(sessionStorage.getItem('sppg_sess')||'null');
-  if(s&&(Date.now()-s.ts)<28800000){// 8h
-    SESS=s;
-    if(s.role==='admin')enterAdmin();
-    else enterKaryawan();
-  }
-}catch(e){}
+async function init(){
+  await loadAll();
+  startRealtimeSync();
+  // restore session if still valid
+  try{
+    const s=JSON.parse(sessionStorage.getItem('sppg_sess')||'null');
+    if(s&&(Date.now()-s.ts)<28800000){
+      SESS=s;
+      if(s.role==='admin')enterAdmin();
+      else enterKaryawan();
+    }
+  }catch(e){}
+}
+
+// Jalankan init setelah Firebase modul siap
+if(window._FB_READY){
+  init();
+} else {
+  window.addEventListener('firebase-ready', init, {once:true});
+  // Fallback jika event sudah terlewat (timing race)
+  setTimeout(()=>{ if(!USERS.length) init(); }, 2000);
+}
 </script>
 </body>
 </html>
